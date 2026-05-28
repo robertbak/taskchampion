@@ -4,28 +4,42 @@ use crate::operation::Operation;
 use crate::storage::send_wrapper::{WrappedStorage, WrappedStorageTxn, Wrapper};
 use crate::storage::{Storage, StorageTxn, TaskMap, VersionId, DEFAULT_BASE_VERSION};
 use async_trait::async_trait;
-use idb::{CursorDirection, DatabaseEvent, Query, Transaction, TransactionMode};
+use idb::{DatabaseEvent, Query, TransactionMode};
+#[cfg(not(target_arch = "wasm32"))]
+use idb::{CursorDirection, Transaction};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
 use wasm_bindgen::JsValue;
 
+#[cfg(target_arch = "wasm32")]
+type DbHandle = std::rc::Rc<idb::Database>;
+#[cfg(not(target_arch = "wasm32"))]
+type DbHandle = idb::Database;
+
 struct Inner {
-    db: idb::Database,
+    db: DbHandle,
 }
 
 #[async_trait(?Send)]
 impl WrappedStorage for Inner {
     async fn txn<'a>(&'a mut self) -> Result<Box<dyn WrappedStorageTxn + 'a>> {
-        Ok(Box::new(InnerTxn(Some(self.db.transaction(
-            &[
-                schema::TASKS,
-                schema::OPERATIONS,
-                schema::SYNC_META,
-                schema::WORKING_SET,
-            ],
-            TransactionMode::ReadWrite,
-        )?))))
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Ok(Box::new(InnerTxn(Some(self.db.transaction(
+                &[
+                    schema::TASKS,
+                    schema::OPERATIONS,
+                    schema::SYNC_META,
+                    schema::WORKING_SET,
+                ],
+                TransactionMode::ReadWrite,
+            )?))))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(Box::new(InnerTxn::load(self.db.clone()).await?))
+        }
     }
 }
 
@@ -98,11 +112,13 @@ struct StoredOperation {
 }
 
 /// Convert a JsValue to an Operation.
+#[cfg(not(target_arch = "wasm32"))]
 fn js2op(js: JsValue) -> Result<Operation> {
     Ok(serde_wasm_bindgen::from_value::<StoredOperation>(js)?.operation)
 }
 
 /// Convert an Operation to a JsValue.
+#[cfg(not(target_arch = "wasm32"))]
 fn op2js(operation: Operation, unsynced: bool) -> Result<JsValue> {
     let operation = StoredOperation {
         uuid: operation.get_uuid(),
@@ -112,8 +128,10 @@ fn op2js(operation: Operation, unsynced: bool) -> Result<JsValue> {
     Ok(serde_wasm_bindgen::to_value(&operation)?)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct InnerTxn(Option<Transaction>);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl InnerTxn {
     fn idb_txn(&self) -> Result<&idb::Transaction> {
         if let Some(transaction) = &self.0 {
@@ -138,6 +156,7 @@ impl InnerTxn {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[async_trait(?Send)]
 impl WrappedStorageTxn for InnerTxn {
     async fn get_task(&mut self, uuid: Uuid) -> Result<Option<TaskMap>> {
@@ -174,12 +193,7 @@ impl WrappedStorageTxn for InnerTxn {
             .await
         {
             Ok(_) => Ok(true),
-
-            Err(idb::Error::DomException(e)) if e.name() == "ConstraintError" => {
-                // IndexedDB returns ConstraintError when the entry already exists,
-                // which `create_task` indicates by returning false.
-                Ok(false)
-            }
+            Err(idb::Error::DomException(e)) if e.name() == "ConstraintError" => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
@@ -235,21 +249,14 @@ impl WrappedStorageTxn for InnerTxn {
     async fn set_base_version(&mut self, version: VersionId) -> Result<()> {
         let sync_meta = self.idb_txn()?.object_store(schema::SYNC_META)?;
         let base_version: JsValue = "base_version".into();
-        sync_meta
-            .put(&uuid2js(version)?, Some(&base_version))?
-            .await?;
+        sync_meta.put(&uuid2js(version)?, Some(&base_version))?.await?;
         Ok(())
     }
 
     async fn get_task_operations(&mut self, uuid: Uuid) -> Result<Vec<Operation>> {
-        let ops_by_uuid = self
-            .idb_txn()?
-            .object_store(schema::OPERATIONS)?
-            .index(schema::OPERATIONS_BY_UUID)?;
+        let ops_by_uuid = self.idb_txn()?.object_store(schema::OPERATIONS)?.index(schema::OPERATIONS_BY_UUID)?;
         let mut res = Vec::new();
-        let mut maybe_cursor = ops_by_uuid
-            .open_cursor(Some(Query::Key(uuid2js(uuid)?)), None)?
-            .await?;
+        let mut maybe_cursor = ops_by_uuid.open_cursor(Some(Query::Key(uuid2js(uuid)?)), None)?.await?;
         while let Some(cursor) = maybe_cursor {
             res.push(js2op(cursor.value()?)?);
             maybe_cursor = cursor.next(None)?.await?;
@@ -258,12 +265,8 @@ impl WrappedStorageTxn for InnerTxn {
     }
 
     async fn unsynced_operations(&mut self) -> Result<Vec<Operation>> {
-        let ops_by_synced = self
-            .idb_txn()?
-            .object_store(schema::OPERATIONS)?
-            .index(schema::OPERATIONS_BY_UNSYNCED)?;
+        let ops_by_synced = self.idb_txn()?.object_store(schema::OPERATIONS)?.index(schema::OPERATIONS_BY_UNSYNCED)?;
         let mut res = Vec::new();
-        // Using no query here returns only values with the `unsynced` property set.
         let mut maybe_cursor = ops_by_synced.open_cursor(None, None)?.await?;
         while let Some(cursor) = maybe_cursor {
             res.push(js2op(cursor.value()?)?);
@@ -273,43 +276,21 @@ impl WrappedStorageTxn for InnerTxn {
     }
 
     async fn num_unsynced_operations(&mut self) -> Result<usize> {
-        let ops_by_synced = self
-            .idb_txn()?
-            .object_store(schema::OPERATIONS)?
-            .index(schema::OPERATIONS_BY_UNSYNCED)?;
-        let mut count = 0;
-        // Using no query here returns only values with the `unsynced` property set.
-        let mut maybe_cursor = ops_by_synced.open_cursor(None, None)?.await?;
-        while let Some(cursor) = maybe_cursor {
-            count += 1;
-            maybe_cursor = cursor.next(None)?.await?;
-        }
-        Ok(count)
+        Ok(self.unsynced_operations().await?.len())
     }
 
     async fn add_operation(&mut self, op: Operation) -> Result<()> {
-        let operations = self.idb_txn()?.object_store(schema::OPERATIONS)?;
-        operations.add(&op2js(op, true)?, None)?.await?;
+        self.idb_txn()?.object_store(schema::OPERATIONS)?.add(&op2js(op, true)?, None)?.await?;
         Ok(())
     }
 
     async fn remove_operation(&mut self, op: Operation) -> Result<()> {
-        // Iterate operations in reverse, to get the highest index.
         let operations = self.idb_txn()?.object_store(schema::OPERATIONS)?;
-        let maybe_cursor = operations
-            .open_cursor(None, Some(CursorDirection::Prev))?
-            .await?;
-        let Some(cursor) = maybe_cursor else {
-            return Err(operation_not_found());
-        };
-
+        let maybe_cursor = operations.open_cursor(None, Some(CursorDirection::Prev))?.await?;
+        let Some(cursor) = maybe_cursor else { return Err(operation_not_found()); };
         let found_op = serde_wasm_bindgen::from_value::<StoredOperation>(cursor.value()?)?;
-        if found_op.unsynced == 0 {
-            return Err(operation_synced());
-        }
-        if found_op.operation != op {
-            return Err(operation_not_found());
-        }
+        if found_op.unsynced == 0 { return Err(operation_synced()); }
+        if found_op.operation != op { return Err(operation_not_found()); }
         cursor.delete()?.await?;
         Ok(())
     }
@@ -317,39 +298,26 @@ impl WrappedStorageTxn for InnerTxn {
     async fn sync_complete(&mut self) -> Result<()> {
         let ops = self.idb_txn()?.object_store(schema::OPERATIONS)?;
         let ops_by_synced = ops.index(schema::OPERATIONS_BY_UNSYNCED)?;
-
-        // Update all operations to indicate they are sync'd. Using no query here returns only
-        // values with the `unsynced` property set.
         let mut maybe_cursor = ops_by_synced.open_cursor(None, None)?.await?;
         while let Some(cursor) = maybe_cursor {
             let op = js2op(cursor.value()?)?;
             cursor.update(&op2js(op, false)?)?.await?;
             maybe_cursor = cursor.next(None)?.await?;
         }
-
-        // Now delete all operations for which no task exists (usually deleted tasks).
-        let task_uuids: HashSet<Uuid, std::hash::RandomState> =
-            HashSet::from_iter(self.all_task_uuids().await?.drain(..));
+        let task_uuids: HashSet<Uuid, std::hash::RandomState> = HashSet::from_iter(self.all_task_uuids().await?.drain(..));
         let mut maybe_cursor = ops.open_cursor(None, None)?.await?;
         while let Some(cursor) = maybe_cursor {
             let stored_op = serde_wasm_bindgen::from_value::<StoredOperation>(cursor.value()?)?;
-            if let Some(uuid) = stored_op.uuid {
-                if !task_uuids.contains(&uuid) {
-                    cursor.delete()?.await?;
-                }
-            }
+            if let Some(uuid) = stored_op.uuid { if !task_uuids.contains(&uuid) { cursor.delete()?.await?; } }
             maybe_cursor = cursor.next(None)?.await?;
         }
-
         Ok(())
     }
 
     async fn get_working_set(&mut self) -> Result<Vec<Option<Uuid>>> {
         let working_set = self.idb_txn()?.object_store(schema::WORKING_SET)?;
         let mut res = vec![None];
-        let mut maybe_cursor = working_set
-            .open_cursor(None, Some(CursorDirection::Prev))?
-            .await?;
+        let mut maybe_cursor = working_set.open_cursor(None, Some(CursorDirection::Prev))?.await?;
         while let Some(cursor) = maybe_cursor {
             let id = cursor.key()?.as_f64().ok_or_else(invalid)? as usize;
             let uuid = js2uuid(cursor.value()?)?;
@@ -362,26 +330,18 @@ impl WrappedStorageTxn for InnerTxn {
 
     async fn add_to_working_set(&mut self, uuid: Uuid) -> Result<usize> {
         let next_working_set_id = self.get_next_working_set_number().await?;
-        let working_set = self.idb_txn()?.object_store(schema::WORKING_SET)?;
-        working_set
-            .add(&uuid2js(uuid)?, Some(&next_working_set_id.into()))?
-            .await?;
+        self.idb_txn()?.object_store(schema::WORKING_SET)?.add(&uuid2js(uuid)?, Some(&next_working_set_id.into()))?.await?;
         Ok(next_working_set_id)
     }
 
     async fn set_working_set_item(&mut self, id: usize, uuid: Option<Uuid>) -> Result<()> {
         let working_set = self.idb_txn()?.object_store(schema::WORKING_SET)?;
-        if let Some(uuid) = uuid {
-            working_set.put(&uuid2js(uuid)?, Some(&id.into()))?.await?;
-        } else {
-            working_set.delete(Query::Key(id.into()))?.await?;
-        }
+        if let Some(uuid) = uuid { working_set.put(&uuid2js(uuid)?, Some(&id.into()))?.await?; } else { working_set.delete(Query::Key(id.into()))?.await?; }
         Ok(())
     }
 
     async fn clear_working_set(&mut self) -> Result<()> {
-        let working_set = self.idb_txn()?.object_store(schema::WORKING_SET)?;
-        working_set.clear()?.await?;
+        self.idb_txn()?.object_store(schema::WORKING_SET)?.clear()?.await?;
         Ok(())
     }
 
@@ -391,13 +351,106 @@ impl WrappedStorageTxn for InnerTxn {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for InnerTxn {
     fn drop(&mut self) {
         if let Some(txn) = self.0.take() {
-            // Make an attempt to abort the transaction, but without any recourse
-            // if it fails.
             let _ = txn.abort();
         }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct InnerTxn {
+    db: DbHandle,
+    tasks: HashMap<Uuid, TaskMap>,
+    operations: Vec<StoredOperation>,
+    working_set: BTreeMap<usize, Uuid>,
+    base_version: VersionId,
+    committed: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl InnerTxn {
+    async fn load(db: DbHandle) -> Result<Self> {
+        let txn = db.transaction(&[schema::TASKS, schema::OPERATIONS, schema::SYNC_META, schema::WORKING_SET], TransactionMode::ReadWrite)?;
+        let tasks_store = txn.object_store(schema::TASKS)?;
+        let mut tasks = HashMap::new();
+        let mut c = tasks_store.open_cursor(None, None)?.await?;
+        while let Some(cur) = c { tasks.insert(js2uuid(cur.key()?)?, js2task(cur.value()?)?); c = cur.next(None)?.await?; }
+
+        let ops_store = txn.object_store(schema::OPERATIONS)?;
+        let mut operations = Vec::new();
+        let mut c = ops_store.open_cursor(None, None)?.await?;
+        while let Some(cur) = c { operations.push(serde_wasm_bindgen::from_value::<StoredOperation>(cur.value()?)?); c = cur.next(None)?.await?; }
+
+        let sync_meta = txn.object_store(schema::SYNC_META)?;
+        let base_key: JsValue = "base_version".into();
+        let base_version = if let Some(version) = sync_meta.get(Query::Key(base_key))?.await? { js2uuid(version)? } else { DEFAULT_BASE_VERSION };
+
+        let ws_store = txn.object_store(schema::WORKING_SET)?;
+        let mut working_set = BTreeMap::new();
+        let mut c = ws_store.open_cursor(None, None)?.await?;
+        while let Some(cur) = c {
+            let id = cur.key()?.as_f64().ok_or_else(invalid)? as usize;
+            let uuid = js2uuid(cur.value()?)?;
+            working_set.insert(id, uuid);
+            c = cur.next(None)?.await?;
+        }
+        txn.commit()?;
+        Ok(Self { db, tasks, operations, working_set, base_version, committed: false })
+    }
+
+    fn ensure_open(&self) -> Result<()> {
+        if self.committed { Err(already_committed()) } else { Ok(()) }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[async_trait(?Send)]
+impl WrappedStorageTxn for InnerTxn {
+    async fn get_task(&mut self, uuid: Uuid) -> Result<Option<TaskMap>> { self.ensure_open()?; Ok(self.tasks.get(&uuid).cloned()) }
+    async fn get_pending_tasks(&mut self) -> Result<Vec<(Uuid, TaskMap)>> { self.ensure_open()?; let mut out=Vec::new(); for (_i,uuid) in self.working_set.iter().rev() { if let Some(t)=self.tasks.get(uuid) { out.push((*uuid,t.clone())); } } Ok(out) }
+    async fn create_task(&mut self, uuid: Uuid) -> Result<bool> { self.ensure_open()?; if self.tasks.contains_key(&uuid){Ok(false)} else { self.tasks.insert(uuid, HashMap::new()); Ok(true)} }
+    async fn set_task(&mut self, uuid: Uuid, task: TaskMap) -> Result<()> { self.ensure_open()?; self.tasks.insert(uuid, task); Ok(()) }
+    async fn delete_task(&mut self, uuid: Uuid) -> Result<bool> { self.ensure_open()?; Ok(self.tasks.remove(&uuid).is_some()) }
+    async fn all_tasks(&mut self) -> Result<Vec<(Uuid, TaskMap)>> { self.ensure_open()?; Ok(self.tasks.iter().map(|(u,t)| (*u,t.clone())).collect()) }
+    async fn all_task_uuids(&mut self) -> Result<Vec<Uuid>> { self.ensure_open()?; Ok(self.tasks.keys().copied().collect()) }
+    async fn base_version(&mut self) -> Result<VersionId> { self.ensure_open()?; Ok(self.base_version) }
+    async fn set_base_version(&mut self, version: VersionId) -> Result<()> { self.ensure_open()?; self.base_version=version; Ok(()) }
+    async fn get_task_operations(&mut self, uuid: Uuid) -> Result<Vec<Operation>> { self.ensure_open()?; Ok(self.operations.iter().filter(|o| o.uuid==Some(uuid)).map(|o| o.operation.clone()).collect()) }
+    async fn unsynced_operations(&mut self) -> Result<Vec<Operation>> { self.ensure_open()?; Ok(self.operations.iter().filter(|o| o.unsynced!=0).map(|o| o.operation.clone()).collect()) }
+    async fn num_unsynced_operations(&mut self) -> Result<usize> { self.ensure_open()?; Ok(self.operations.iter().filter(|o| o.unsynced!=0).count()) }
+    async fn add_operation(&mut self, op: Operation) -> Result<()> { self.ensure_open()?; self.operations.push(StoredOperation{uuid: op.get_uuid(), operation: op, unsynced:1}); Ok(()) }
+    async fn remove_operation(&mut self, op: Operation) -> Result<()> { self.ensure_open()?; let Some(last)=self.operations.last() else { return Err(operation_not_found()) }; if last.unsynced==0 { return Err(operation_synced()) } if last.operation!=op { return Err(operation_not_found()) } self.operations.pop(); Ok(()) }
+    async fn sync_complete(&mut self) -> Result<()> { self.ensure_open()?; for o in &mut self.operations { o.unsynced=0; } let uuids: HashSet<Uuid> = self.tasks.keys().copied().collect(); self.operations.retain(|o| o.uuid.is_none_or(|u| uuids.contains(&u))); Ok(()) }
+    async fn get_working_set(&mut self) -> Result<Vec<Option<Uuid>>> { self.ensure_open()?; let max=self.working_set.keys().max().copied().unwrap_or(0); let mut res=vec![None; max+1.max(1)]; if res.is_empty(){res.push(None);} for (i,u) in &self.working_set { if *i>=res.len(){res.resize(*i+1,None);} res[*i]=Some(*u);} if res.is_empty(){res.push(None);} if res[0].is_some(){res[0]=None;} Ok(res) }
+    async fn add_to_working_set(&mut self, uuid: Uuid) -> Result<usize> { self.ensure_open()?; let next=self.working_set.keys().max().copied().unwrap_or(0)+1; self.working_set.insert(next, uuid); Ok(next) }
+    async fn set_working_set_item(&mut self, id: usize, uuid: Option<Uuid>) -> Result<()> { self.ensure_open()?; if let Some(u)=uuid { self.working_set.insert(id,u);} else { self.working_set.remove(&id);} Ok(()) }
+    async fn clear_working_set(&mut self) -> Result<()> { self.ensure_open()?; self.working_set.clear(); Ok(()) }
+    async fn commit(&mut self) -> Result<()> {
+        self.ensure_open()?;
+        let txn = self.db.transaction(&[schema::TASKS, schema::OPERATIONS, schema::SYNC_META, schema::WORKING_SET], TransactionMode::ReadWrite)?;
+        let tasks_store = txn.object_store(schema::TASKS)?;
+        tasks_store.clear()?.await?;
+        for (uuid, task) in &self.tasks { tasks_store.put(&task2js(task.clone())?, Some(&uuid2js(*uuid)?))?.await?; }
+
+        let ops_store = txn.object_store(schema::OPERATIONS)?;
+        ops_store.clear()?.await?;
+        for op in &self.operations { ops_store.add(&serde_wasm_bindgen::to_value(op)?, None)?.await?; }
+
+        let sync_meta = txn.object_store(schema::SYNC_META)?;
+        sync_meta.clear()?.await?;
+        let base_key: JsValue = "base_version".into();
+        sync_meta.put(&uuid2js(self.base_version)?, Some(&base_key))?.await?;
+
+        let ws_store = txn.object_store(schema::WORKING_SET)?;
+        ws_store.clear()?.await?;
+        for (id, uuid) in &self.working_set { ws_store.put(&uuid2js(*uuid)?, Some(&(*id as f64).into()))?.await?; }
+
+        txn.commit()?;
+        self.committed = true;
+        Ok(())
     }
 }
 
@@ -433,6 +486,8 @@ impl IndexedDbStorage {
                     schema::upgrade(db, old_version).unwrap()
                 });
                 let db = open_request.await?;
+                #[cfg(target_arch = "wasm32")]
+                let db = std::rc::Rc::new(db);
 
                 Ok(Inner { db })
             })
